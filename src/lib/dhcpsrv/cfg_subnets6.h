@@ -14,6 +14,7 @@
 #include <dhcpsrv/cfg_shared_networks.h>
 #include <dhcpsrv/subnet.h>
 #include <dhcpsrv/subnet_id.h>
+#include <dhcpsrv/subnet_prefix_tree.h>
 #include <dhcpsrv/subnet_selector.h>
 #include <util/optional.h>
 #include <boost/shared_ptr.hpp>
@@ -188,13 +189,10 @@ public:
     /// associated with any subnet. If not, it is checked if the link address
     /// is in range with any of the subnets.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets (possibly a couple of times)
-    /// to find the one which fulfills the search criteria. The subnet storage
-    /// is implemented as a simple STL vector which precludes fast searches
-    /// using specific keys. Hence, full scan is required. To improve the
-    /// search performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
+    /// @note Address-based subnet selection uses a prefix tree built from
+    /// the configured subnets, so its cost is independent of the number of
+    /// subnets. The tree is built lazily and rebuilt whenever the subnet
+    /// collection changes.
     ///
     /// @param selector Const reference to the selector structure which holds
     /// various information extracted from the client's packet which are used
@@ -228,13 +226,10 @@ public:
     /// address. For other purposes the @c selectSubnet(SubnetSelector) should
     /// rather be used instead.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets (possibly a couple of times)
-    /// to find the one which fulfills the search criteria. The subnet storage
-    /// is implemented as a simple STL vector which precludes fast searches
-    /// using specific keys. Hence, full scan is required. To improve the
-    /// search performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
+    /// @note Address-based subnet selection uses a prefix tree built from
+    /// the configured subnets, so its cost is independent of the number of
+    /// subnets. The tree is built lazily and rebuilt whenever the subnet
+    /// collection changes.
     ///
     /// @param address Address for which the subnet is searched.
     /// @param client_classes Optional parameter specifying the classes that
@@ -295,14 +290,6 @@ private:
     /// If any of the subnets is explicitly associated with the interface
     /// name, the subnet is returned.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets to find the one which fulfills
-    /// the search criteria. The subnet storage is implemented as a
-    /// simple STL vector which precludes fast searches using specific
-    /// keys. Hence, full scan is required. To improve the search
-    /// performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
-    ///
     /// @param iface_name Interface name.
     /// @param client_classes Optional parameter specifying the classes that
     /// the client belongs to.
@@ -319,14 +306,6 @@ private:
     /// of the subnets is explicitly associated with that interface id, the
     /// subnet is returned.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets to find the one which fulfills
-    /// the search criteria. The subnet storage is implemented as a
-    /// simple STL vector which precludes fast searches using specific
-    /// keys. Hence, full scan is required. To improve the search
-    /// performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
-    ///
     /// @param interface_id An instance of the Interface ID option received
     /// from the client.
     /// @param client_classes Optional parameter specifying the classes that
@@ -339,6 +318,9 @@ private:
 
     /// @brief A container for IPv6 subnets.
     Subnet6Collection subnets_;
+
+    /// @brief Prefix tree indexing @c subnets_ for address-based selection.
+    LazySubnetPrefixIndex<Subnet6Ptr> prefix_index_;
 
 };
 

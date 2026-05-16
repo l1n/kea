@@ -13,6 +13,7 @@
 #include <dhcpsrv/cfg_shared_networks.h>
 #include <dhcpsrv/subnet.h>
 #include <dhcpsrv/subnet_id.h>
+#include <dhcpsrv/subnet_prefix_tree.h>
 #include <dhcpsrv/subnet_selector.h>
 #include <boost/shared_ptr.hpp>
 #include <string>
@@ -204,13 +205,10 @@ public:
     ///
     /// If the address matches with a subnet, the subnet is returned.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets (possibly a couple of times)
-    /// to find the one which fulfills the search criteria. The subnet storage
-    /// is implemented as a simple STL vector which precludes fast searches
-    /// using specific keys. Hence, full scan is required. To improve the
-    /// search performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
+    /// @note Address-based subnet selection uses a prefix tree built from
+    /// the configured subnets, so its cost is independent of the number of
+    /// subnets. The tree is built lazily and rebuilt whenever the subnet
+    /// collection changes.
     ///
     /// @param selector Const reference to the selector structure which holds
     /// various information extracted from the client's packet which are used
@@ -235,13 +233,10 @@ public:
     /// testing. This method is also called by the
     /// @c selectSubnet(SubnetSelector).
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets to find the one which fulfills
-    /// the search criteria. The subnet storage is implemented as a simple
-    /// STL vector which precludes fast searches using specific keys.
-    /// Hence, full scan is required. To improve the search performance a
-    /// different container type is required, e.g. multi-index container,
-    /// or something of a similar functionality.
+    /// @note This method uses a prefix tree built from the configured
+    /// subnets, so the cost of a lookup is independent of the number of
+    /// subnets. The tree is built lazily and rebuilt when the subnet
+    /// collection changes.
     ///
     /// @param address Address for which the subnet is searched.
     /// @param client_classes Optional parameter specifying the classes that
@@ -259,14 +254,6 @@ public:
     /// local incoming traffic, even when the addresses on local interfaces do
     /// not match a subnet definition. This method is also called by the
     /// @c selectSubnet(SubnetSelector).
-    ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets to find the one which fulfills
-    /// the search criteria. The subnet storage is implemented as a simple
-    /// STL vector which precludes fast searches using specific keys.
-    /// Hence, full scan is required. To improve the search performance a
-    /// different container type is required, e.g. multi-index container,
-    /// or something of a similar functionality.
     ///
     /// @param iface name of the interface to be matched.
     /// @param client_classes Optional parameter specifying the classes that
@@ -341,6 +328,9 @@ private:
 
     /// @brief A container for IPv4 subnets.
     Subnet4Collection subnets_;
+
+    /// @brief Prefix tree indexing @c subnets_ for address-based selection.
+    LazySubnetPrefixIndex<Subnet4Ptr> prefix_index_;
 
 };
 

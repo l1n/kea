@@ -215,6 +215,7 @@ kea_dhcpsrv_headers = [
     'srv_config.h',
     'subnet.h',
     'subnet_id.h',
+    'subnet_prefix_tree.h',
     'subnet_selector.h',
     'timer_mgr.h',
     'tracking_lease_mgr.h',

@@ -42,6 +42,7 @@ CfgSubnets6::add(const Subnet6Ptr& subnet) {
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_ADD_SUBNET6)
               .arg(subnet->toText());
     static_cast<void>(subnets_.insert(subnet));
+    prefix_index_.markStale();
 }
 
 Subnet6Ptr
@@ -55,6 +56,7 @@ CfgSubnets6::replace(const Subnet6Ptr& subnet) {
     }
     Subnet6Ptr old = *subnet_it;
     bool ret = index.replace(subnet_it, subnet);
+    prefix_index_.markStale();
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_UPDATE_SUBNET6)
         .arg(subnet_id).arg(ret);
@@ -82,6 +84,7 @@ CfgSubnets6::del(const SubnetID& subnet_id) {
     Subnet6Ptr subnet = *subnet_it;
 
     index.erase(subnet_it);
+    prefix_index_.markStale();
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_DEL_SUBNET6)
         .arg(subnet->toText());
@@ -190,6 +193,8 @@ CfgSubnets6::merge(CfgOptionDefPtr cfg_def, CfgSharedNetworks6Ptr networks,
         // Instantiate the configured allocators and their states.
         other_subnet->createAllocators();
     }
+
+    prefix_index_.markStale();
 }
 
 ConstSubnet6Ptr
@@ -298,14 +303,25 @@ CfgSubnets6::selectSubnet(const asiolink::IOAddress& address,
         }
     }
 
-    // No success so far. Check if the specified address is in range
-    // with any subnet.
-    for (auto const& subnet : subnets_) {
-        if (subnet->inRange(address) && subnet->clientSupported(client_classes)) {
-            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_SUBNET6)
-                      .arg(subnet->toText()).arg(address.toText());
-            return (subnet);
+    // No success so far. Check if the specified address is in range with
+    // any subnet. Visit every subnet whose prefix contains the address and
+    // keep the one with the lowest identifier that also supports the client
+    // classes, which preserves the selection order of a linear scan over
+    // the subnet collection (ordered by subnet identifier).
+    Subnet6Ptr selected;
+    prefix_index_.forEachMatch(subnets_, address,
+                               [&](const Subnet6Ptr& subnet) {
+        if (subnet->inRange(address) &&
+            subnet->clientSupported(client_classes) &&
+            (!selected || (subnet->getID() < selected->getID()))) {
+            selected = subnet;
         }
+    });
+
+    if (selected) {
+        LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_SUBNET6)
+            .arg(selected->toText()).arg(address.toText());
+        return (selected);
     }
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
@@ -384,12 +400,12 @@ CfgSubnets6::getSubnet(const SubnetID subnet_id) const {
 SubnetIDSet
 CfgSubnets6::getLinks(const IOAddress& link_addr) const {
     SubnetIDSet links;
-    for (auto const& subnet : subnets_) {
-        if (!subnet->inRange(link_addr)) {
-            continue;
+    prefix_index_.forEachMatch(subnets_, link_addr,
+                               [&](const Subnet6Ptr& subnet) {
+        if (subnet->inRange(link_addr)) {
+            links.insert(subnet->getID());
         }
-        links.insert(subnet->getID());
-    }
+    });
     return (links);
 }
 
@@ -582,6 +598,7 @@ CfgSubnets6::initAllocatorsAfterConfigure() {
 void
 CfgSubnets6::clear() {
     subnets_.clear();
+    prefix_index_.markStale();
 }
 
 ElementPtr
