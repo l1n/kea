@@ -561,10 +561,13 @@ TEST(CfgSubnets4Test, selectSharedNetworkByIface) {
     EXPECT_EQ(2, selected->getID());
 
     // Try selecting by eth1 again, but this time set subnet specific
-    // interface name to eth0. Subnet selection should fail.
+    // interface name to eth0. Subnet selection should fail. The subnets are
+    // re-added so that the selection indexes pick up the modified interface.
     selector.iface_name_ = "eth1";
     subnet1->setIface("eth0");
     subnet3->setIface("eth0");
+    cfg.replace(subnet1);
+    cfg.replace(subnet3);
     selected = cfg.selectSubnet(selector);
     ASSERT_FALSE(selected);
 
@@ -740,9 +743,11 @@ TEST(CfgSubnets4Test, selectSubnetByOptionSelect) {
     selector.option_select_ = IOAddress("192.0.2.130");
     EXPECT_EQ(subnet3, cfg.selectSubnet(selector));
 
-    // Over relay-info too
+    // Over relay-info too. The subnet is re-added so that the selection
+    // indexes pick up the modified relay address.
     selector.giaddr_ = IOAddress("10.0.0.1");
     subnet2->addRelayAddress(IOAddress("10.0.0.1"));
+    cfg.replace(subnet2);
     EXPECT_EQ(subnet3, cfg.selectSubnet(selector));
     selector.option_select_ = IOAddress("0.0.0.0");
     EXPECT_EQ(subnet2, cfg.selectSubnet(selector));
@@ -780,10 +785,14 @@ TEST(CfgSubnets4Test, selectSubnetByRelayAddress) {
     selector.giaddr_ = IOAddress("10.0.0.3");
     EXPECT_FALSE(cfg.selectSubnet(selector));
 
-    // Now specify relay info
+    // Now specify relay info. The subnets are re-added so that the
+    // selection indexes pick up the modified relay addresses.
     subnet1->addRelayAddress(IOAddress("10.0.0.1"));
     subnet2->addRelayAddress(IOAddress("10.0.0.2"));
     subnet3->addRelayAddress(IOAddress("10.0.0.3"));
+    cfg.replace(subnet1);
+    cfg.replace(subnet2);
+    cfg.replace(subnet3);
 
     // And try again. This time relay-info is there and should match.
     selector.giaddr_ = IOAddress("10.0.0.1");

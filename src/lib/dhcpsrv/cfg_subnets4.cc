@@ -41,6 +41,7 @@ CfgSubnets4::add(const Subnet4Ptr& subnet) {
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_ADD_SUBNET4)
               .arg(subnet->toText());
     static_cast<void>(subnets_.insert(subnet));
+    markIndexesStale();
 }
 
 Subnet4Ptr
@@ -54,6 +55,7 @@ CfgSubnets4::replace(const Subnet4Ptr& subnet) {
     }
     Subnet4Ptr old = *subnet_it;
     bool ret = index.replace(subnet_it, subnet);
+    markIndexesStale();
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_UPDATE_SUBNET4)
         .arg(subnet_id).arg(ret);
@@ -81,6 +83,7 @@ CfgSubnets4::del(const SubnetID& subnet_id) {
     Subnet4Ptr subnet = *subnet_it;
 
     index.erase(subnet_it);
+    markIndexesStale();
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_DEL_SUBNET4)
         .arg(subnet->toText());
@@ -187,6 +190,8 @@ CfgSubnets4::merge(CfgOptionDefPtr cfg_def, CfgSharedNetworks4Ptr networks,
         // Instantiate the configured allocator and its state.
         other_subnet->createAllocators();
     }
+
+    markIndexesStale();
 }
 
 ConstSubnet4Ptr
@@ -313,37 +318,18 @@ CfgSubnets4::selectSubnet(const SubnetSelector& selector) const {
     }
 
     // If relayed message has been received, try to match the giaddr with the
-    // relay address specified for a subnet and/or shared network. It is also
-    // possible that the relay address will not match with any of the relay
-    // addresses across all subnets, but we need to verify that for all subnets
-    // before we can try to use the giaddr to match with the subnet prefix.
+    // relay address specified for a subnet and/or shared network. If the
+    // giaddr does not match any subnet's relay address, it is used below to
+    // match against the subnet prefixes instead.
     if (!selector.giaddr_.isV4Zero()) {
-        for (auto const& subnet : subnets_) {
-
-            // If relay information is specified for this subnet, it must match.
-            // Otherwise, we ignore this subnet.
-            if (subnet->hasRelays()) {
-                if (!subnet->hasRelayAddress(selector.giaddr_)) {
-                    continue;
-                }
-            } else {
-                // Relay information is not specified on the subnet level,
-                // so let's try matching on the shared network level.
-                SharedNetwork4Ptr network;
-                subnet->getSharedNetwork(network);
-                if (!network || !(network->hasRelayAddress(selector.giaddr_))) {
-                    continue;
-                }
-            }
-
-            // If a subnet meets the client class criteria return it.
-            if (subnet->clientSupported(selector.client_classes_)) {
-                LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
-                          DHCPSRV_CFGMGR_SUBNET4_RELAY)
-                    .arg(subnet->toText())
-                    .arg(selector.giaddr_.toText());
-                return (subnet);
-            }
+        ConstSubnet4Ptr subnet = selectSubnetByRelay(selector.giaddr_,
+                                                     selector.client_classes_);
+        if (subnet) {
+            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
+                      DHCPSRV_CFGMGR_SUBNET4_RELAY)
+                .arg(subnet->toText())
+                .arg(selector.giaddr_.toText());
+            return (subnet);
         }
         LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
                   DHCPSRV_SUBNET4_SELECT_BY_RELAY_ADDRESS_NO_MATCH)
@@ -416,36 +402,23 @@ CfgSubnets4::selectSubnet(const SubnetSelector& selector) const {
 ConstSubnet4Ptr
 CfgSubnets4::selectSubnet(const std::string& iface,
                           const ClientClasses& client_classes) const {
-    for (auto const& subnet : subnets_) {
-        ConstSubnet4Ptr subnet_selected;
+    if (!iface.empty()) {
+        ensureIndexes();
 
-        // First, try subnet specific interface name.
-        if (!subnet->getIface(Network4::Inheritance::NONE).empty()) {
-            if (subnet->getIface(Network4::Inheritance::NONE) == iface) {
-                subnet_selected = subnet;
-            }
-
-        } else {
-            // Interface not specified for a subnet, so let's try if
-            // we can match with shared network specific setting of
-            // the interface.
-            SharedNetwork4Ptr network;
-            subnet->getSharedNetwork(network);
-            if (network &&
-                (network->getIface(Network4::Inheritance::NONE) == iface)) {
-                subnet_selected = subnet;
-            }
-        }
+        // Among the subnets configured (directly or via their shared
+        // network) to use this interface, return the one with the lowest
+        // identifier that also supports the client classes.
+        Subnet4Ptr subnet_selected = selectLowestId(iface_index_, iface,
+            [&](const Subnet4Ptr& subnet) {
+                return (subnet->clientSupported(client_classes));
+            });
 
         if (subnet_selected) {
-            // If a subnet meets the client class criteria return it.
-            if (subnet_selected->clientSupported(client_classes)) {
-                LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
-                          DHCPSRV_CFGMGR_SUBNET4_IFACE)
-                    .arg(subnet->toText())
-                    .arg(iface);
-                return (subnet_selected);
-            }
+            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
+                      DHCPSRV_CFGMGR_SUBNET4_IFACE)
+                .arg(subnet_selected->toText())
+                .arg(iface);
+            return (subnet_selected);
         }
     }
 
@@ -467,20 +440,26 @@ CfgSubnets4::getSubnet(const SubnetID subnet_id) const {
 ConstSubnet4Ptr
 CfgSubnets4::selectSubnet(const IOAddress& address,
                           const ClientClasses& client_classes) const {
-    for (auto const& subnet : subnets_) {
+    ensureIndexes();
 
-        // Address is in range for the subnet prefix, so return it.
-        if (!subnet->inRange(address)) {
-            continue;
+    // Walk the prefix tree to visit every subnet whose prefix contains the
+    // address. Keep the one with the lowest identifier that also supports
+    // the client classes, which preserves the selection order of a linear
+    // scan over the subnet collection (ordered by subnet identifier).
+    Subnet4Ptr selected;
+    prefix_tree_.forEachMatch(address, [&](const Subnet4Ptr& subnet) {
+        if (subnet->inRange(address) &&
+            subnet->clientSupported(client_classes) &&
+            (!selected || (subnet->getID() < selected->getID()))) {
+            selected = subnet;
         }
+    });
 
-        // If a subnet meets the client class criteria return it.
-        if (subnet->clientSupported(client_classes)) {
-            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_SUBNET4_ADDR)
-                .arg(subnet->toText())
-                .arg(address.toText());
-            return (subnet);
-        }
+    if (selected) {
+        LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_SUBNET4_ADDR)
+            .arg(selected->toText())
+            .arg(address.toText());
+        return (selected);
     }
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
@@ -493,14 +472,67 @@ CfgSubnets4::selectSubnet(const IOAddress& address,
 
 SubnetIDSet
 CfgSubnets4::getLinks(const IOAddress& link_addr) const {
+    ensureIndexes();
+
     SubnetIDSet links;
-    for (auto const& subnet : subnets_) {
-        if (!subnet->inRange(link_addr)) {
-            continue;
+    prefix_tree_.forEachMatch(link_addr, [&](const Subnet4Ptr& subnet) {
+        if (subnet->inRange(link_addr)) {
+            links.insert(subnet->getID());
         }
-        links.insert(subnet->getID());
-    }
+    });
     return (links);
+}
+
+void
+CfgSubnets4::rebuildIndexes() const {
+    prefix_tree_.clear();
+    iface_index_.clear();
+    relay_index_.clear();
+
+    for (auto const& subnet : subnets_) {
+        // Index the subnet by its prefix for address-based selection.
+        prefix_tree_.insert(subnet);
+
+        SharedNetwork4Ptr network;
+        subnet->getSharedNetwork(network);
+
+        // Index the subnet by its interface name. The interface may be
+        // specified for the subnet itself or, when absent, inherited from
+        // the shared network the subnet belongs to.
+        std::string iface = subnet->getIface(Network::Inheritance::NONE);
+        if (iface.empty() && network) {
+            iface = network->getIface(Network::Inheritance::NONE);
+        }
+        if (!iface.empty()) {
+            iface_index_.insert(std::make_pair(iface, subnet));
+        }
+
+        // Index the subnet by its relay addresses. As with the interface,
+        // relay information may be specified for the subnet or inherited
+        // from its shared network.
+        if (subnet->hasRelays()) {
+            for (auto const& address : subnet->getRelayAddresses()) {
+                relay_index_.insert(std::make_pair(address.toText(), subnet));
+            }
+        } else if (network && network->hasRelays()) {
+            for (auto const& address : network->getRelayAddresses()) {
+                relay_index_.insert(std::make_pair(address.toText(), subnet));
+            }
+        }
+    }
+}
+
+ConstSubnet4Ptr
+CfgSubnets4::selectSubnetByRelay(const IOAddress& relay_address,
+                                 const ClientClasses& client_classes) const {
+    ensureIndexes();
+
+    // Among the subnets configured with this relay address, return the one
+    // with the lowest identifier that also supports the client classes.
+    return (selectLowestId(relay_index_, relay_address.toText(),
+        [&](const Subnet4Ptr& subnet) {
+            return (subnet->clientSupported(client_classes));
+        }));
 }
 
 void
@@ -622,6 +654,7 @@ CfgSubnets4::initAllocatorsAfterConfigure() {
 void
 CfgSubnets4::clear() {
     subnets_.clear();
+    markIndexesStale();
 }
 
 ElementPtr

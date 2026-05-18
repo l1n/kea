@@ -14,10 +14,12 @@
 #include <dhcpsrv/cfg_shared_networks.h>
 #include <dhcpsrv/subnet.h>
 #include <dhcpsrv/subnet_id.h>
+#include <dhcpsrv/subnet_prefix_tree.h>
 #include <dhcpsrv/subnet_selector.h>
 #include <util/optional.h>
 #include <boost/shared_ptr.hpp>
 #include <string>
+#include <unordered_map>
 
 namespace isc {
 namespace dhcp {
@@ -37,6 +39,12 @@ public:
     /// @brief Adds new subnet to the configuration.
     ///
     /// @param subnet Pointer to the subnet being added.
+    ///
+    /// @note The subnet selection indexes are derived from the subnets in
+    /// the configuration. A subnet should therefore be fully configured
+    /// before it is added. If a subnet (or its shared network) is modified
+    /// in place after being added, @c replace must be called to refresh the
+    /// indexes.
     ///
     /// @throw isc::DuplicateSubnetID If the subnet id for the new subnet
     /// duplicates id of an existing subnet.
@@ -188,13 +196,11 @@ public:
     /// associated with any subnet. If not, it is checked if the link address
     /// is in range with any of the subnets.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets (possibly a couple of times)
-    /// to find the one which fulfills the search criteria. The subnet storage
-    /// is implemented as a simple STL vector which precludes fast searches
-    /// using specific keys. Hence, full scan is required. To improve the
-    /// search performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
+    /// @note Subnet selection is backed by lookup indexes (a prefix tree
+    /// for address matching and hashed indexes for interface name,
+    /// interface id and relay address matching), so its cost is independent
+    /// of the number of configured subnets. The indexes are built lazily
+    /// and rebuilt whenever the subnet collection changes.
     ///
     /// @param selector Const reference to the selector structure which holds
     /// various information extracted from the client's packet which are used
@@ -228,13 +234,10 @@ public:
     /// address. For other purposes the @c selectSubnet(SubnetSelector) should
     /// rather be used instead.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets (possibly a couple of times)
-    /// to find the one which fulfills the search criteria. The subnet storage
-    /// is implemented as a simple STL vector which precludes fast searches
-    /// using specific keys. Hence, full scan is required. To improve the
-    /// search performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
+    /// @note Address-based subnet selection uses a prefix tree built from
+    /// the configured subnets, so its cost is independent of the number of
+    /// subnets. The tree is built lazily and rebuilt whenever the subnet
+    /// collection changes.
     ///
     /// @param address Address for which the subnet is searched.
     /// @param client_classes Optional parameter specifying the classes that
@@ -295,14 +298,6 @@ private:
     /// If any of the subnets is explicitly associated with the interface
     /// name, the subnet is returned.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets to find the one which fulfills
-    /// the search criteria. The subnet storage is implemented as a
-    /// simple STL vector which precludes fast searches using specific
-    /// keys. Hence, full scan is required. To improve the search
-    /// performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
-    ///
     /// @param iface_name Interface name.
     /// @param client_classes Optional parameter specifying the classes that
     /// the client belongs to.
@@ -319,14 +314,6 @@ private:
     /// of the subnets is explicitly associated with that interface id, the
     /// subnet is returned.
     ///
-    /// @todo This method requires performance improvement! It currently
-    /// iterates over all existing subnets to find the one which fulfills
-    /// the search criteria. The subnet storage is implemented as a
-    /// simple STL vector which precludes fast searches using specific
-    /// keys. Hence, full scan is required. To improve the search
-    /// performance a different container type is required, e.g.
-    /// multi-index container, or something of a similar functionality.
-    ///
     /// @param interface_id An instance of the Interface ID option received
     /// from the client.
     /// @param client_classes Optional parameter specifying the classes that
@@ -337,8 +324,52 @@ private:
     selectSubnet(const OptionPtr& interface_id,
                  const ClientClasses& client_classes) const;
 
+    /// @brief Returns a subnet matching a relay address.
+    ///
+    /// Looks up the relay address index for subnets which have the given
+    /// address configured as a relay address (on the subnet itself or on
+    /// the shared network it belongs to) and returns the one with the
+    /// lowest subnet identifier that also supports the given client classes.
+    ///
+    /// @param relay_address Relay address to be matched.
+    /// @param client_classes Classes that the client belongs to.
+    /// @return Pointer to the selected subnet or null if no subnet found.
+    ConstSubnet6Ptr selectSubnetByRelay(const asiolink::IOAddress& relay_address,
+                                        const ClientClasses& client_classes) const;
+
+    /// @brief Marks the subnet selection indexes as needing a rebuild.
+    ///
+    /// Called by all methods that modify the subnet collection.
+    void markIndexesStale() {
+        index_guard_.markStale();
+    }
+
+    /// @brief Rebuilds the selection indexes if they are stale.
+    void ensureIndexes() const {
+        index_guard_.ensureBuilt([this] { rebuildIndexes(); });
+    }
+
+    /// @brief Rebuilds the prefix tree and the relay/interface/interface-id
+    /// indexes from the subnet collection.
+    void rebuildIndexes() const;
+
     /// @brief A container for IPv6 subnets.
     Subnet6Collection subnets_;
+
+    /// @brief Prefix tree indexing @c subnets_ for address-based selection.
+    mutable SubnetPrefixTree<Subnet6Ptr> prefix_tree_;
+
+    /// @brief Index mapping interface names to subnets.
+    mutable std::unordered_multimap<std::string, Subnet6Ptr> iface_index_;
+
+    /// @brief Index mapping interface id options (in text form) to subnets.
+    mutable std::unordered_multimap<std::string, Subnet6Ptr> interface_id_index_;
+
+    /// @brief Index mapping relay addresses (in text form) to subnets.
+    mutable std::unordered_multimap<std::string, Subnet6Ptr> relay_index_;
+
+    /// @brief Guards lazy (re)building of the selection indexes.
+    LazyRebuildGuard index_guard_;
 
 };
 

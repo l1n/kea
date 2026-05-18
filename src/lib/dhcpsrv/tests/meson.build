@@ -117,6 +117,7 @@ sources = [
     'shared_network_unittest.cc',
     'shared_networks_list_parser_unittest.cc',
     'srv_config_unittest.cc',
+    'subnet_prefix_tree_unittest.cc',
     'subnet_unittest.cc',
     'test_get_callout_handle.cc',
     'timer_mgr_unittest.cc',

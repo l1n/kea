@@ -42,6 +42,7 @@ CfgSubnets6::add(const Subnet6Ptr& subnet) {
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_ADD_SUBNET6)
               .arg(subnet->toText());
     static_cast<void>(subnets_.insert(subnet));
+    markIndexesStale();
 }
 
 Subnet6Ptr
@@ -55,6 +56,7 @@ CfgSubnets6::replace(const Subnet6Ptr& subnet) {
     }
     Subnet6Ptr old = *subnet_it;
     bool ret = index.replace(subnet_it, subnet);
+    markIndexesStale();
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_UPDATE_SUBNET6)
         .arg(subnet_id).arg(ret);
@@ -82,6 +84,7 @@ CfgSubnets6::del(const SubnetID& subnet_id) {
     Subnet6Ptr subnet = *subnet_it;
 
     index.erase(subnet_it);
+    markIndexesStale();
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_DEL_SUBNET6)
         .arg(subnet->toText());
@@ -190,6 +193,8 @@ CfgSubnets6::merge(CfgOptionDefPtr cfg_def, CfgSharedNetworks6Ptr networks,
         // Instantiate the configured allocators and their states.
         other_subnet->createAllocators();
     }
+
+    markIndexesStale();
 }
 
 ConstSubnet6Ptr
@@ -267,45 +272,40 @@ ConstSubnet6Ptr
 CfgSubnets6::selectSubnet(const asiolink::IOAddress& address,
                           const ClientClasses& client_classes,
                           const bool is_relay_address) const {
+    ensureIndexes();
+
     // If the specified address is a relay address we first need to match
-    // it with the relay addresses specified for all subnets.
+    // it with the relay addresses specified for the subnets.
     if (is_relay_address) {
-        for (auto const& subnet : subnets_) {
-
-            // If the specified address matches a relay address, return this
-            // subnet.
-            if (subnet->hasRelays()) {
-                if (!subnet->hasRelayAddress(address)) {
-                    continue;
-                }
-
-            } else {
-                SharedNetwork6Ptr network;
-                subnet->getSharedNetwork(network);
-                if (!network || !network->hasRelayAddress(address)) {
-                    continue;
-                }
-            }
-
-            if (subnet->clientSupported(client_classes)) {
-                // The relay address is matching the one specified for a subnet
-                // or its shared network.
-                LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
-                          DHCPSRV_CFGMGR_SUBNET6_RELAY)
-                    .arg(subnet->toText()).arg(address.toText());
-                return (subnet);
-            }
+        ConstSubnet6Ptr subnet = selectSubnetByRelay(address, client_classes);
+        if (subnet) {
+            // The relay address is matching the one specified for a subnet
+            // or its shared network.
+            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
+                      DHCPSRV_CFGMGR_SUBNET6_RELAY)
+                .arg(subnet->toText()).arg(address.toText());
+            return (subnet);
         }
     }
 
-    // No success so far. Check if the specified address is in range
-    // with any subnet.
-    for (auto const& subnet : subnets_) {
-        if (subnet->inRange(address) && subnet->clientSupported(client_classes)) {
-            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_SUBNET6)
-                      .arg(subnet->toText()).arg(address.toText());
-            return (subnet);
+    // No success so far. Check if the specified address is in range with
+    // any subnet. Visit every subnet whose prefix contains the address and
+    // keep the one with the lowest identifier that also supports the client
+    // classes, which preserves the selection order of a linear scan over
+    // the subnet collection (ordered by subnet identifier).
+    Subnet6Ptr selected;
+    prefix_tree_.forEachMatch(address, [&](const Subnet6Ptr& subnet) {
+        if (subnet->inRange(address) &&
+            subnet->clientSupported(client_classes) &&
+            (!selected || (subnet->getID() < selected->getID()))) {
+            selected = subnet;
         }
+    });
+
+    if (selected) {
+        LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE, DHCPSRV_CFGMGR_SUBNET6)
+            .arg(selected->toText()).arg(address.toText());
+        return (selected);
     }
 
     LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
@@ -321,18 +321,21 @@ CfgSubnets6::selectSubnet(const std::string& iface_name,
                           const ClientClasses& client_classes) const {
     // If empty interface specified, we can't select subnet by interface.
     if (!iface_name.empty()) {
-        for (auto const& subnet : subnets_) {
+        ensureIndexes();
 
-            // If interface name matches with the one specified for the subnet
-            // and the client is not rejected based on the classification,
-            // return the subnet.
-            if ((subnet->getIface() == iface_name) &&
-                subnet->clientSupported(client_classes)) {
-                LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
-                          DHCPSRV_CFGMGR_SUBNET6_IFACE)
-                    .arg(subnet->toText()).arg(iface_name);
-                return (subnet);
-            }
+        // Among the subnets configured to use this interface, return the
+        // one with the lowest identifier that also supports the client
+        // classes.
+        Subnet6Ptr selected = selectLowestId(iface_index_, iface_name,
+            [&](const Subnet6Ptr& subnet) {
+                return (subnet->clientSupported(client_classes));
+            });
+
+        if (selected) {
+            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
+                      DHCPSRV_CFGMGR_SUBNET6_IFACE)
+                .arg(selected->toText()).arg(iface_name);
+            return (selected);
         }
     }
 
@@ -350,19 +353,25 @@ CfgSubnets6::selectSubnet(const OptionPtr& interface_id,
     // We can only select subnet using an interface id, if the interface
     // id is known.
     if (interface_id) {
-        for (auto const& subnet : subnets_) {
+        ensureIndexes();
 
-            // If interface id matches for the subnet and the subnet is not
-            // rejected based on the classification.
-            if (subnet->getInterfaceId() &&
-                subnet->getInterfaceId()->equals(interface_id) &&
-                subnet->clientSupported(client_classes)) {
+        // The interface id index is keyed by the text form of the option;
+        // re-check the match with equals() to guard against distinct
+        // options sharing a text representation. Return the matching subnet
+        // with the lowest identifier that also supports the client classes.
+        Subnet6Ptr selected = selectLowestId(interface_id_index_,
+                                             interface_id->toText(),
+            [&](const Subnet6Ptr& subnet) {
+                return (subnet->getInterfaceId() &&
+                        subnet->getInterfaceId()->equals(interface_id) &&
+                        subnet->clientSupported(client_classes));
+            });
 
-                LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
+        if (selected) {
+            LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
                       DHCPSRV_CFGMGR_SUBNET6_IFACE_ID)
-                    .arg(subnet->toText());
-                return (subnet);
-            }
+                .arg(selected->toText());
+            return (selected);
         }
 
         LOG_DEBUG(dhcpsrv_logger, DHCPSRV_DBG_TRACE,
@@ -383,14 +392,69 @@ CfgSubnets6::getSubnet(const SubnetID subnet_id) const {
 
 SubnetIDSet
 CfgSubnets6::getLinks(const IOAddress& link_addr) const {
+    ensureIndexes();
+
     SubnetIDSet links;
-    for (auto const& subnet : subnets_) {
-        if (!subnet->inRange(link_addr)) {
-            continue;
+    prefix_tree_.forEachMatch(link_addr, [&](const Subnet6Ptr& subnet) {
+        if (subnet->inRange(link_addr)) {
+            links.insert(subnet->getID());
         }
-        links.insert(subnet->getID());
-    }
+    });
     return (links);
+}
+
+void
+CfgSubnets6::rebuildIndexes() const {
+    prefix_tree_.clear();
+    iface_index_.clear();
+    interface_id_index_.clear();
+    relay_index_.clear();
+
+    for (auto const& subnet : subnets_) {
+        // Index the subnet by its prefix for address-based selection.
+        prefix_tree_.insert(subnet);
+
+        // Index the subnet by its interface name (with inheritance, to
+        // match the lookup performed by selectSubnet()).
+        std::string iface = subnet->getIface();
+        if (!iface.empty()) {
+            iface_index_.insert(std::make_pair(iface, subnet));
+        }
+
+        // Index the subnet by its interface id option, if present.
+        if (subnet->getInterfaceId()) {
+            interface_id_index_.insert(
+                std::make_pair(subnet->getInterfaceId()->toText(), subnet));
+        }
+
+        // Index the subnet by its relay addresses. Relay information may
+        // be specified for the subnet itself or, when absent, inherited
+        // from the shared network the subnet belongs to.
+        SharedNetwork6Ptr network;
+        subnet->getSharedNetwork(network);
+        if (subnet->hasRelays()) {
+            for (auto const& address : subnet->getRelayAddresses()) {
+                relay_index_.insert(std::make_pair(address.toText(), subnet));
+            }
+        } else if (network && network->hasRelays()) {
+            for (auto const& address : network->getRelayAddresses()) {
+                relay_index_.insert(std::make_pair(address.toText(), subnet));
+            }
+        }
+    }
+}
+
+ConstSubnet6Ptr
+CfgSubnets6::selectSubnetByRelay(const IOAddress& relay_address,
+                                 const ClientClasses& client_classes) const {
+    ensureIndexes();
+
+    // Among the subnets configured with this relay address, return the one
+    // with the lowest identifier that also supports the client classes.
+    return (selectLowestId(relay_index_, relay_address.toText(),
+        [&](const Subnet6Ptr& subnet) {
+            return (subnet->clientSupported(client_classes));
+        }));
 }
 
 void
@@ -582,6 +646,7 @@ CfgSubnets6::initAllocatorsAfterConfigure() {
 void
 CfgSubnets6::clear() {
     subnets_.clear();
+    markIndexesStale();
 }
 
 ElementPtr
