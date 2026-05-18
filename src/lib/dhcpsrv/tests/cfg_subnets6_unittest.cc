@@ -282,10 +282,14 @@ TEST(CfgSubnets6Test, selectSubnetByRelayAddress) {
     selector.first_relay_linkaddr_ = IOAddress("2001:db8:ff::3");
     EXPECT_FALSE(cfg.selectSubnet(selector));
 
-    // Now specify relay information.
+    // Now specify relay information. The subnets are re-added so that the
+    // selection indexes pick up the modified relay addresses.
     subnet1->addRelayAddress(IOAddress("2001:db8:ff::1"));
     subnet2->addRelayAddress(IOAddress("2001:db8:ff::2"));
     subnet3->addRelayAddress(IOAddress("2001:db8:ff::3"));
+    cfg.replace(subnet1);
+    cfg.replace(subnet2);
+    cfg.replace(subnet3);
 
     // And try again. This time relay-info is there and should match.
     selector.first_relay_linkaddr_ = IOAddress("2001:db8:ff::1");
@@ -343,10 +347,15 @@ TEST(CfgSubnets6Test, selectSubnetByNetworkRelayAddress) {
     selector.first_relay_linkaddr_ = IOAddress("2001:db8:ff::3");
     EXPECT_FALSE(cfg.selectSubnet(selector));
 
-    // Now specify relay information.
+    // Now specify relay information. The subnets are re-added so that the
+    // selection indexes pick up the relay addresses set on their shared
+    // networks.
     network1->addRelayAddress(IOAddress("2001:db8:ff::1"));
     network2->addRelayAddress(IOAddress("2001:db8:ff::2"));
     network3->addRelayAddress(IOAddress("2001:db8:ff::3"));
+    cfg.replace(subnet1);
+    cfg.replace(subnet2);
+    cfg.replace(subnet3);
 
     // And try again. This time relay-info is there and should match.
     selector.first_relay_linkaddr_ = IOAddress("2001:db8:ff::1");

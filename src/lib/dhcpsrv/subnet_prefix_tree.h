@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace isc {
@@ -157,83 +159,85 @@ private:
     std::unique_ptr<Node> root_;
 };
 
-/// @brief A @c SubnetPrefixTree that is rebuilt lazily from a subnet
-/// collection.
+/// @brief A thread-safe latch for lazily (re)building derived data.
 ///
-/// This wraps a @c SubnetPrefixTree together with the machinery needed to
-/// keep it in sync with a subnet collection. The owning configuration calls
-/// @ref markStale whenever it modifies its subnet collection; the tree is
-/// then rebuilt on the next query.
+/// A configuration object that maintains derived lookup structures (such
+/// as @c SubnetPrefixTree and the relay/interface indexes) uses this latch
+/// to rebuild them on demand. It calls @ref markStale whenever the source
+/// data changes, and @ref ensureBuilt before every query.
 ///
 /// Rebuilding is thread safe: when several threads query concurrently after
-/// a @ref markStale, exactly one of them rebuilds the tree and the others
-/// wait for it. Queries that run while the tree is up to date take no lock.
-/// The owner must not modify the subnet collection concurrently with
-/// queries.
-///
-/// @tparam SubnetPtrType Type of the pointer to a subnet, as for
-/// @c SubnetPrefixTree.
-template <typename SubnetPtrType>
-class LazySubnetPrefixIndex {
+/// a @ref markStale, exactly one of them runs the rebuild and the others
+/// wait for it. Queries that run while the data is up to date take no lock.
+/// The owner must not modify the source data concurrently with queries.
+class LazyRebuildGuard {
 public:
 
-    /// @brief Marks the prefix tree as needing a rebuild.
+    /// @brief Marks the guarded data as needing a rebuild.
     ///
-    /// Called by the owner whenever its subnet collection changes.
+    /// Called by the owner whenever the source data changes.
     void markStale() {
         stale_.store(true, std::memory_order_relaxed);
     }
 
-    /// @brief Invokes a callback for every subnet whose prefix contains
-    /// the given address, rebuilding the tree first if it is stale.
+    /// @brief Runs @c rebuild once if the guarded data is stale.
     ///
-    /// @tparam CollectionType Type of the subnet collection; iterating it
-    /// must yield @c SubnetPtrType values.
-    /// @tparam Callback Callable accepting a single @c const
-    /// @c SubnetPtrType& argument.
-    /// @param collection Subnet collection the tree is (re)built from.
-    /// @param address Address for which the covering subnets are sought.
-    /// @param callback Callable invoked once for each covering subnet.
-    template <typename CollectionType, typename Callback>
-    void forEachMatch(const CollectionType& collection,
-                      const isc::asiolink::IOAddress& address,
-                      Callback callback) const {
-        ensure(collection);
-        tree_.forEachMatch(address, callback);
-    }
-
-private:
-
-    /// @brief Rebuilds the prefix tree from the collection if it is stale.
-    ///
-    /// @tparam CollectionType Type of the subnet collection.
-    /// @param collection Subnet collection the tree is rebuilt from.
-    template <typename CollectionType>
-    void ensure(const CollectionType& collection) const {
+    /// @tparam RebuildFn Niladic callable that rebuilds the derived data.
+    /// @param rebuild Callable invoked, under the lock, when a rebuild is
+    /// needed.
+    template <typename RebuildFn>
+    void ensureBuilt(RebuildFn rebuild) const {
         if (!stale_.load(std::memory_order_acquire)) {
             return;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        // Another thread may have rebuilt the tree while we waited.
+        // Another thread may have rebuilt the data while we waited.
         if (!stale_.load(std::memory_order_relaxed)) {
             return;
         }
-        tree_.clear();
-        for (auto const& subnet : collection) {
-            tree_.insert(subnet);
-        }
+        rebuild();
         stale_.store(false, std::memory_order_release);
     }
 
-    /// @brief The prefix tree, rebuilt lazily from the subnet collection.
-    mutable SubnetPrefixTree<SubnetPtrType> tree_;
+private:
 
-    /// @brief Set to true when the prefix tree must be rebuilt.
+    /// @brief Set to true when the guarded data must be rebuilt.
     mutable std::atomic<bool> stale_{true};
 
-    /// @brief Protects the rebuilding of the prefix tree.
+    /// @brief Protects the rebuilding of the guarded data.
     mutable std::mutex mutex_;
 };
+
+/// @brief Returns the eligible subnet with the lowest identifier indexed
+/// under a key.
+///
+/// Looks up @c key in @c index and returns the subnet with the lowest
+/// subnet identifier for which @c match returns true. This reproduces the
+/// selection order of a linear scan over a subnet collection ordered by
+/// subnet identifier.
+///
+/// @tparam SubnetPtrType Type of the pointer to a subnet.
+/// @tparam Predicate Callable accepting a @c const @c SubnetPtrType& and
+/// returning bool.
+/// @param index Multimap from key to subnet.
+/// @param key Key to look up.
+/// @param match Predicate that an indexed subnet must satisfy to be eligible.
+/// @return The eligible subnet with the lowest identifier, or null if none.
+template <typename SubnetPtrType, typename Predicate>
+SubnetPtrType
+selectLowestId(const std::unordered_multimap<std::string, SubnetPtrType>& index,
+               const std::string& key, Predicate match) {
+    SubnetPtrType selected;
+    auto range = index.equal_range(key);
+    for (auto it = range.first; it != range.second; ++it) {
+        SubnetPtrType const& subnet = it->second;
+        if (match(subnet) &&
+            (!selected || (subnet->getID() < selected->getID()))) {
+            selected = subnet;
+        }
+    }
+    return (selected);
+}
 
 } // end of namespace isc::dhcp
 } // end of namespace isc
